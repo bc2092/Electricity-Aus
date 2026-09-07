@@ -279,6 +279,81 @@ def rolling_by_region(
     )
 
 
+def rolling_period_by_region(
+    df: pd.DataFrame,
+    months: tuple[int, ...] = (1, 3, 12),
+    end: pd.Timestamp | str | None = None,
+    years: int | None = None,
+) -> pd.DataFrame:
+    # The `period` breakdown (one row per time-of-day slot) computed over the
+    # rolling windows of rolling_by_region instead of over calendar years.
+    # Anchors are the latest month end (or `end`) and that same month end in
+    # each earlier year, going back as far as the data supports unless `years`
+    # caps them; each window is (anchor - N months, anchor].
+    # Key: REGION, yyyy, mm, window, time -- yyyy/mm name the month the window
+    # ends in, `window` its length in months. Aggregation matches
+    # group_by_region: volume weighted nominal and real prices plus a "NEM" row.
+    end_ts = pd.Timestamp(end) if end is not None else df["SETTLEMENTDATE"].max()
+    first_ts = df["SETTLEMENTDATE"].min()
+
+    frames: list[pd.DataFrame] = []
+    step = 0
+    while years is None or step < years:
+        anchor = end_ts - pd.DateOffset(years=step)
+        if anchor <= first_ts:
+            break
+        step += 1
+
+        # The anchor is midnight on the 1st, which closes the month before it,
+        # so the window is named for that month rather than the stamp's own.
+        anchor_month = (anchor - pd.Timedelta(days=1)).to_period("M")
+
+        for n in months:
+            start_ts = anchor - pd.DateOffset(months=n)
+            if start_ts < first_ts:
+                continue
+            window = df[
+                (df["SETTLEMENTDATE"] > start_ts) & (df["SETTLEMENTDATE"] <= anchor)
+            ].copy()
+            if window.empty:
+                continue
+            window["yyyy"] = anchor_month.year
+            window["mm"] = anchor_month.month
+            window["window"] = n
+            out = group_by_region(window, by=["yyyy", "mm", "window", "time"])
+            out["window_end"] = anchor
+            out["window_start"] = start_ts
+            frames.append(out)
+
+    if not frames:
+        return pd.DataFrame()
+
+    out = pd.concat(frames, ignore_index=True)
+    return (
+        out[
+            [
+                "REGION",
+                "yyyy",
+                "mm",
+                "window",
+                "time",
+                "MWh",
+                "value_dollars",
+                "RRP",
+                "days",
+                "value_dollars_real",
+                "RRP_real",
+                "window_start",
+                "window_end",
+            ]
+        ]
+        .sort_values(
+            ["window", "yyyy", "mm", "REGION", "time"],
+            ascending=[True, False, False, True, True],
+        )
+        .reset_index(drop=True)
+    )
+
 PRICE_COLUMNS = ("RRP", "RRP_real")
 
 
@@ -536,6 +611,7 @@ def fetch_generation_by_fueltech(
     api_key: str | None = None,
     cache_dir: str | Path = "data/openelectricity",
     overwrite: bool = False,
+    include_cached_history: bool = True,
 ) -> pd.DataFrame:
     # Monthly NEM energy (MWh) by fuel technology from the OpenElectricity API
     # (the former OpenNEM). The community plan bills per call, so each month is
@@ -547,6 +623,12 @@ def fetch_generation_by_fueltech(
     # solar_rooftop, battery_charging, ...) or the coarser "fueltech_group"
     # (coal, gas, wind, solar, ...). by_region=True splits by NEM region
     # instead of returning the whole-NEM total.
+    #
+    # include_cached_history=True also returns any cached months that fall
+    # before start_yyyymm, so the output keeps the full history already on
+    # disk even when the API window (and hence the requested start) only
+    # reaches back a couple of years. Those older months are read from the
+    # cache only -- never fetched -- so gaps there are simply absent.
     #
     # Loads (battery_charging, pumps) come back as positive magnitudes, and
     # the "battery" fueltech is the net of charging and discharging (negative
@@ -560,8 +642,27 @@ def fetch_generation_by_fueltech(
     cache_dir = Path(cache_dir)
     months = [_parse_yyyymm(m) for m in _iter_months(start, end)]
 
+    history: list[date] = []
+    if include_cached_history:
+        earliest = _earliest_cached_month(cache_dir, primary, grouping)
+        if earliest is not None and earliest < start:
+            history = [
+                _parse_yyyymm(m)
+                for m in _iter_months(earliest, _add_months(start, -1))
+            ]
+            print(
+                f"including cached history: {earliest:%Y%m} -> "
+                f"{_add_months(start, -1):%Y%m}"
+            )
+
     frames: list[pd.DataFrame] = []
     wanted: list[date] = []
+    for month in history:
+        # Cache-only: outside the API window, so a missing month stays missing.
+        cached = _read_month_cache(cache_dir, primary, grouping, month)
+        if cached is not None:
+            frames.append(cached)
+
     for month in months:
         cached = None if overwrite else _read_month_cache(
             cache_dir, primary, grouping, month
@@ -617,6 +718,19 @@ def _runs_within_span(months: list[date], months_span: int = 24):
 def _add_months(d: date, months: int) -> date:
     total = d.year * 12 + (d.month - 1) + months
     return date(total // 12, total % 12 + 1, 1)
+
+
+def _earliest_cached_month(
+    cache_dir: Path, primary: str, grouping: str
+) -> date | None:
+    # Earliest month sitting in the cache for this primary/grouping pair.
+    prefix = f"NEM_energy_1M_{primary}_{grouping}_"
+    stamps = sorted(
+        p.stem[len(prefix):]
+        for p in cache_dir.glob(f"{prefix}*.json")
+        if p.stem[len(prefix):].isdigit()
+    )
+    return _parse_yyyymm(stamps[0]) if stamps else None
 
 
 def _month_cache_path(
@@ -811,6 +925,7 @@ if __name__ == "__main__":
     # keeps that month's final day in the window.
     last_month_end = df["SETTLEMENTDATE"].max().to_period("M").to_timestamp()
     rolling = rolling_by_region(df, end=last_month_end)
+    period_rolling = rolling_period_by_region(df, end=last_month_end)
     print(f"rolling windows end: {(last_month_end - pd.Timedelta(days=1)).date()} 24:00")
     yearly_stats = describe_by(df, "yyyy")
     year_time_stats = describe_by(df, ["yyyy",'time'])
@@ -820,6 +935,7 @@ if __name__ == "__main__":
     quarterly.to_csv(output_dir / "quarterly.csv", index=False)
     period.to_csv(output_dir / "period.csv", index=False)
     rolling.to_csv(output_dir / "rolling.csv", index=False)
+    period_rolling.to_csv(output_dir / "period_rolling.csv", index=False)
     yearly_stats.to_csv(output_dir / "yearly_stats.csv", index=False)
     
     year_time_stats.to_csv(output_dir / "year_time_stats.csv", index=False)
