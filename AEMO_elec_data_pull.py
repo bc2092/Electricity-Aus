@@ -692,13 +692,31 @@ def fetch_generation_by_fueltech(
     frames = [f for f in frames if not f.empty]
     if not frames:
         return pd.DataFrame()
-
     out = pd.concat(frames, ignore_index=True)
-    return (
+    out = (
         out.drop_duplicates(["yyyymm", "REGION", grouping])
         .sort_values(["yyyymm", "REGION", grouping])
         .reset_index(drop=True)
     )
+    out["last_date"] = _last_date_in_month(out["date"])
+    # Every bucket starts on the 1st, so the day of last_date is the day count.
+    out["days"] = out["last_date"].dt.day
+    out["MWh_per_day"] = out["MWh"] / out["days"]
+    out["MW_average"] = out["MWh_per_day"] / 24  # Assuming 24 hours in a day
+    return out
+
+
+def _last_date_in_month(month_start: pd.Series) -> pd.Series:
+    # Last day of data behind each monthly bucket, so MWh / day count gives
+    # average daily generation. A closed month runs to its final calendar
+    # day; the current month is still filling, so it runs only to yesterday
+    # (the last complete day, Brisbane time).
+    month_end = month_start.dt.to_period("M").dt.to_timestamp(how="end").dt.normalize()
+    yesterday = (
+        pd.Timestamp.now(tz="Australia/Brisbane").tz_localize(None).normalize()
+        - pd.Timedelta(days=1)
+    )
+    return month_end.where(month_end <= yesterday, yesterday)
 
 
 def _runs_within_span(months: list[date], months_span: int = 24):
@@ -889,8 +907,8 @@ def save_price_and_demand(
 if __name__ == "__main__":
     output_dir = Path("data_output")
     output_dir.mkdir(parents=True, exist_ok=True)
-    date_start = "202607"
-    date_end = "202608"
+    date_start = "202608"
+    date_end = "202609"
     # OpenElectricity generation by fuel. The community plan only serves the
     # last 730 days, so start at whichever is later: the range asked for above,
     # or the earliest complete month the plan still covers.
