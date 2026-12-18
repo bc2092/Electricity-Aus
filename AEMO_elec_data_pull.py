@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
-
+import matplotlib.pyplot as plt
 import pandas as pd
 
 REGIONS = ("NSW1", "QLD1", "VIC1", "TAS1", "SA1")
@@ -443,6 +443,60 @@ def describe_by(
     return out.sort_values(keys + ["REGION"]).reset_index(drop=True)
 
 
+def plot_boxplot(chart_data: pd.DataFrame, chart_month: str | None = None) -> None:
+    """Plot RRP_real percentile boxes from chart_data.
+
+    Required columns: time, RRP_real_5%, RRP_real_25%, RRP_real_50%,
+    RRP_real_75%, and RRP_real_95%.
+    If chart_month is provided, include it in the title.
+    """
+    required_columns = (
+        "time",
+        "RRP_real_5%",
+        "RRP_real_25%",
+        "RRP_real_50%",
+        "RRP_real_75%",
+        "RRP_real_95%",
+    )
+    missing_columns = [
+        column for column in required_columns if column not in chart_data.columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            f"chart_data is missing required columns: {', '.join(missing_columns)}"
+        )
+    if chart_data.empty:
+        raise ValueError("chart_data must contain at least one row")
+
+    box_stats = [
+        {
+            "label": row["time"],
+            "whislo": row["RRP_real_5%"],
+            "q1": row["RRP_real_25%"],
+            "med": row["RRP_real_50%"],
+            "q3": row["RRP_real_75%"],
+            "whishi": row["RRP_real_95%"],
+            "fliers": [],
+        }
+        for _, row in chart_data.iterrows()
+    ]
+    fig, ax = plt.subplots(figsize=(14, 6))
+    ax.bxp(box_stats, showfliers=False)
+    tick_step = max(1, (len(chart_data) + 11) // 12)
+    tick_positions = list(range(1, len(chart_data) + 1, tick_step))
+    ax.set_xticks(tick_positions)
+    ax.set_xticklabels(chart_data["time"].iloc[::tick_step], rotation=45, ha="right")
+    ax.set_xlabel("Time of day")
+    ax.set_ylabel("Real RRP ($/MWh)")
+    title = "NEM RRP_real percentiles by time of day"
+    if chart_month is not None:
+        title += f" — {chart_month}"
+    ax.set_title(title)
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    plt.show()
+
+
 def plot_prices(df: pd.DataFrame, label_every: int = 5) -> None:
     import matplotlib.pyplot as plt
 
@@ -484,6 +538,65 @@ def plot_prices(df: pd.DataFrame, label_every: int = 5) -> None:
     lines1, labels1 = ax1.get_legend_handles_labels()
     ax1.legend(lines1, labels1, loc="upper left")
     fig.tight_layout()
+    plt.show()
+
+
+def plot_year_over_year_prices(
+    df: pd.DataFrame,
+    base_end_date: str = "2026-11-30",
+    months: int = 3,
+    window_days: int = 30,
+) -> None:
+    base_p2_end = pd.Timestamp(base_end_date)
+    for months_back in range(months):
+        p2_end = base_p2_end - pd.offsets.MonthEnd(months_back)
+        p2_end_date = p2_end.strftime("%Y-%m-%d")
+        p2_start_date = (p2_end - pd.Timedelta(days=window_days)).strftime("%Y-%m-%d")
+        p1_end = p2_end - pd.DateOffset(years=1)
+        p1_end_date = p1_end.strftime("%Y-%m-%d")
+        p1_start_date = (p1_end - pd.Timedelta(days=window_days)).strftime("%Y-%m-%d")
+
+        p1 = df[(df.date > p1_start_date) & (df.date <= p1_end_date)].groupby(["time"]).agg(
+            MWh=("MWh", "sum"),
+            value_dollars=("value_dollars", "sum"),
+            RRP_average=("RRP", "mean"),
+        )
+        p1["price"] = p1.value_dollars / p1.MWh
+        p1_price = p1.value_dollars.sum() / p1.MWh.sum()
+
+        p2 = df[(df.date > p2_start_date) & (df.date <= p2_end_date)].groupby(["time"]).agg(
+            MWh=("MWh", "sum"),
+            value_dollars=("value_dollars", "sum"),
+            RRP_average=("RRP", "mean"),
+        )
+        p2["price"] = p2.value_dollars / p2.MWh
+        p2_price = p2.value_dollars.sum() / p2.MWh.sum()
+
+        p1_plot = p1.sort_index()
+        p2_plot = p2.sort_index()
+        fig, ax = plt.subplots(figsize=(11, 5))
+        ax.plot(
+            p1_plot.index,
+            p1_plot["price"],
+            label=f"Prior year ({p1_start_date} to {p1_end_date}): ${p1_price:.2f}/MWh",
+        )
+        ax.plot(
+            p2_plot.index,
+            p2_plot["price"],
+            label=f"Current year ({p2_start_date} to {p2_end_date}): ${p2_price:.2f}/MWh",
+        )
+        ax.set_xlabel("Time")
+        ax.set_ylabel("Price ($/MWh)")
+        ax.set_title(f"Electricity price by time of day — period ending {p2_end_date}")
+        tick_step = max(1, (len(p1_plot.index) + 11) // 12)
+        ax.set_xticks(p1_plot.index[::tick_step])
+        ax.tick_params(axis="x", labelrotation=45)
+        for tick in ax.get_xticklabels():
+            tick.set_ha("right")
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+        fig.tight_layout()
+
     plt.show()
 
 
@@ -907,8 +1020,8 @@ def save_price_and_demand(
 if __name__ == "__main__":
     output_dir = Path("data_output")
     output_dir.mkdir(parents=True, exist_ok=True)
-    date_start = "202608"
-    date_end = "202609"
+    date_start = "202610"
+    date_end = "202611"
     # OpenElectricity generation by fuel. The community plan only serves the
     # last 730 days, so start at whichever is later: the range asked for above,
     # or the earliest complete month the plan still covers.
@@ -924,11 +1037,15 @@ if __name__ == "__main__":
     df1 = load_price_and_demand(date_start, date_end)
     df1.drop(columns = ['PERIODTYPE'], inplace=True)
     df1 = add_period_length(df1)
+
+
     df_raw = to_30min(df1)
     path = save_price_and_demand(df_raw)
     print(f"wrote: {path}")
 
     df = pd.read_csv(path, parse_dates=["SETTLEMENTDATE", "period_start"])
+    if False:
+        plot_year_over_year_prices(df, base_end_date="2026-11-30", months=3)
 
     cpi=fetch_cpi("200001")
     df = add_real_values(df, cpi)
@@ -936,6 +1053,54 @@ if __name__ == "__main__":
     monthly = group_by_region(df, by=["yyyymm"])
     quarterly = group_by_region(df, by=["yyyy_qtr"])
     period = group_by_region(df, by=["yyyy","time"])
+    yearly_monthly_period = group_by_region(df, by=["yyyymm","time"])
+
+    monthly_rrp_percentiles = describe_by(df, "yyyymm", columns=["RRP_real"])[
+        [
+            "REGION",
+            "yyyymm",
+            "RRP_real_5%",
+            "RRP_real_25%",
+            "RRP_real_50%",
+            "RRP_real_75%",
+            "RRP_real_95%",
+        ]
+    ]
+    monthly_with_percentiles = monthly.merge(
+        monthly_rrp_percentiles,
+        on=["REGION", "yyyymm"],
+        how="left",
+    )
+    period_percentile_columns = [
+        "RRP_real_5%",
+        "RRP_real_25%",
+        "RRP_real_50%",
+        "RRP_real_75%",
+        "RRP_real_95%",
+    ]
+    period_percentiles = describe_by(
+        df.loc[(df.yyyymm >= '202506')],
+        ["yyyymm", "time"],
+        columns=["RRP_real"],
+    )[["REGION", "yyyymm", "time", *period_percentile_columns]]
+    yearly_monthly_period_with_percentiles = yearly_monthly_period.merge(
+        period_percentiles,
+        on=["REGION", "yyyymm", "time"],
+        how="left",
+    )
+    chart_month = "202606"
+    chart_data = yearly_monthly_period_with_percentiles.loc[
+        (yearly_monthly_period_with_percentiles["REGION"] == "NEM")
+        & (yearly_monthly_period_with_percentiles["yyyymm"].astype(str) == chart_month),
+        ["time", *period_percentile_columns],
+    ].sort_values("time")
+    if chart_data.empty:
+        raise ValueError(f"No NEM RRP_real percentile data found for yyyymm={chart_month}")
+
+    plot_boxplot(chart_data, chart_month)
+
+
+
     # End the windows at the last full month rather than part way through the
     # current one. AEMO stamps a period with its END, so the 00:00 stamp on the
     # 1st closes the month before -- the start of the latest month present is
@@ -947,7 +1112,6 @@ if __name__ == "__main__":
     print(f"rolling windows end: {(last_month_end - pd.Timedelta(days=1)).date()} 24:00")
     yearly_stats = describe_by(df, "yyyy")
     year_time_stats = describe_by(df, ["yyyy",'time'])
-
     yearly.to_csv(output_dir / "yearly.csv", index=False)
     monthly.to_csv(output_dir / "monthly.csv", index=False)
     quarterly.to_csv(output_dir / "quarterly.csv", index=False)
@@ -955,9 +1119,10 @@ if __name__ == "__main__":
     rolling.to_csv(output_dir / "rolling.csv", index=False)
     period_rolling.to_csv(output_dir / "period_rolling.csv", index=False)
     yearly_stats.to_csv(output_dir / "yearly_stats.csv", index=False)
-    
+    yearly_monthly_period.to_csv(output_dir / "yearly_monthly_period.csv", index=False)
     year_time_stats.to_csv(output_dir / "year_time_stats.csv", index=False)
 
+
     #plot_prices(yearly[yearly.REGION == "NEM"])
-    print(df.head())
+    print(df.tail())
     print(df.dtypes)
